@@ -122,6 +122,30 @@ var bufioReaderPool = sync.Pool{
 // which then reply with text.
 var metricsAcceptHeader = string(expfmt.NewFormat(expfmt.TypeProtoDelim)) + ";q=1.0, " + string(expfmt.NewFormat(expfmt.TypeTextPlain)) + ";q=0.5"
 
+// allowedSidecarMetricPrefixes are the metric name prefixes of the metric families that gcsfuse
+// exports, after stripping the optional "volume_" prefix of the k8s_gcs_fuse_volume schema.
+// Why: The sidecar metrics socket lives in the Pod's emptyDir, which is writable by the workload, so a
+// workload can replace it with its own listener. Families with other names are dropped, so that a
+// workload cannot inject arbitrary metric families into the node driver's hostNetwork metrics endpoint.
+var allowedSidecarMetricPrefixes = []string{
+	"fs_",
+	"gcs_",
+	"file_cache_",
+	"grpc_",
+}
+
+// isAllowedSidecarMetricName returns whether the metric family with the given name, as scraped from the
+// sidecar, may be exported by the node driver.
+func isAllowedSidecarMetricName(name string) bool {
+	name = strings.TrimPrefix(name, "volume_")
+	for _, prefix := range allowedSidecarMetricPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 type Manager interface {
 	InitializeHTTPHandler()
 	RegisterMetricsCollector(mountPath, podNamespace, podName, bucketName, nodeName, emptyDirBasePath, podUID, volumeName, k8sControllerType, k8sControllerName string)
@@ -910,6 +934,18 @@ func isEmptyMetricFamily(mf *dto.MetricFamily) bool {
 	return mf == nil || mf.Type == nil || mf.GetName() == "" || len(mf.GetMetric()) == 0
 }
 
+// isExportableMetricFamily returns whether the scraped metric family is non-empty and has an allowed name.
+func (c *metricsCollector) isExportableMetricFamily(mf *dto.MetricFamily) bool {
+	if isEmptyMetricFamily(mf) {
+		return false
+	}
+	if !isAllowedSidecarMetricName(mf.GetName()) {
+		klog.V(4).Infof("dropping unexpected metric family %q scraped from pod %v/%v volume %q", mf.GetName(), c.namespace, c.podName, c.volumeName)
+		return false
+	}
+	return true
+}
+
 func hasValidMetricValue(metricType dto.MetricType, metric *dto.Metric) bool {
 	if metric == nil {
 		return false
@@ -933,7 +969,7 @@ func hasValidMetricValue(metricType dto.MetricType, metric *dto.Metric) bool {
 // transformMetricFamily normalizes the MetricFamily name and injects constLabels directly in-place
 // without allocating intermediate prometheus.Metric or prometheus.Desc wrappers.
 func (c *metricsCollector) transformMetricFamily(metricFamily *dto.MetricFamily) bool {
-	if isEmptyMetricFamily(metricFamily) {
+	if !c.isExportableMetricFamily(metricFamily) {
 		return false
 	}
 
@@ -1042,7 +1078,7 @@ func newConstPrometheusMetric(desc *prometheus.Desc, metricType dto.MetricType, 
 
 // emitMetricFamily iterates MetricFamily, converts metricFamily.Metric to prometheus.Metric, and emits the metric via the given chan.
 func (c *metricsCollector) emitMetricFamily(metricFamily *dto.MetricFamily, ch chan<- prometheus.Metric) {
-	if isEmptyMetricFamily(metricFamily) {
+	if !c.isExportableMetricFamily(metricFamily) {
 		return
 	}
 	help := metricFamily.GetHelp()
